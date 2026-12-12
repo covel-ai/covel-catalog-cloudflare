@@ -35,6 +35,17 @@ async function publicationRoute(env,kind,parts,request,extra=[]) {
   if(action==='finish')return json(await finishPublication(env.DB,id,kind,Date.now(),extra));
   fail(404,'not_found','Unknown publication operation');
 }
+async function cachedArtifact(db,store,revision,id) {
+  const mapped=await store.artifact(revision.revisionId,PACKAGER_VERSION);
+  if(mapped)return mapped;
+  const prepared=await first(db,'SELECT * FROM prepared_artifacts WHERE cache_key=?',id);
+  if(!prepared)return null;
+  if(prepared.identity!==cacheIdentity(revision.entry))fail(409,'cache_conflict','Cached package metadata differs');
+  const artifact=parse(prepared);
+  const policy=await store.allowed(revision.entry,artifact);
+  await attachArtifact(db,revision,artifact,policy,store);
+  return artifact;
+}
 async function handle(request,env,ctx) {
   const url=new URL(request.url),route=url.pathname,method=request.method,store=new Store(env.DB,env.CURSOR_SECRET);
   if(method==='GET'&&route==='/healthz') {
@@ -66,22 +77,18 @@ async function handle(request,env,ctx) {
     const input=downloadSchema.parse(await body(request,4096));
     const revision=await store.revision(input.key,input.revisionId);
     await store.bindRequest(input.key,input.revisionId,input.idempotencyKey);
-    let artifact=await store.artifact(input.revisionId,PACKAGER_VERSION);
     const id=cacheKey(revision.entry);
-    if(!artifact) {
-      const prepared=await first(env.DB,'SELECT * FROM prepared_artifacts WHERE cache_key=?',id);
-      if(prepared){
-        if(prepared.identity!==cacheIdentity(revision.entry))fail(409,'cache_conflict','Cached package metadata differs');
-        artifact=parse(prepared);const policy=await store.allowed(revision.entry,artifact);
-        await attachArtifact(env.DB,revision,artifact,policy,store);
-      }
-    }
+    let artifact=await cachedArtifact(env.DB,store,revision,id);
     if(!artifact) {
       const job=await enqueue(env.DB,{id,type:'artifact',kind:revision.entry.kind,revisionId:revision.revisionId,payload:{entry:revision.entry}},Number(env.MAX_PENDING_JOBS??50));
       if(job.state==='failed')fail(422,'preparation_failed','ZIP preparation failed; an operator must inspect and retry the task');
-      if(job.state==='done')fail(503,'artifact_missing','Prepared artifact must be recovered');
-      ctx.waitUntil(dispatch(env));
-      return json({state:'pending',jobId:id,retryAfter:15},202);
+      if(job.state!=='done') {
+        ctx.waitUntil(dispatch(env));
+        return json({state:'pending',jobId:id,retryAfter:15},202);
+      }
+      // Completion may have committed between the cache miss and enqueue.
+      artifact=await cachedArtifact(env.DB,store,revision,id);
+      if(!artifact)fail(503,'artifact_missing','Prepared artifact must be recovered');
     }
     await store.allowed(revision.entry,artifact);
     validateObject(await env.BUCKET.head(artifact.storageKey),artifact);

@@ -20,18 +20,28 @@ const leaseGuard = (db, pub, now) => guard(db, 'EXISTS(SELECT 1 FROM ingest_lock
 export async function beginPublication(db, input, kind, now=Date.now()) {
   const meta = manifestSchema.parse(input);
   if (meta.kind!==kind) fail(400,'kind_mismatch','Snapshot kind differs from its scope');
-  const id = sha256(JSON.stringify({...meta,generatedAt:null}));
-  const existing = await first(db,'SELECT * FROM snapshots WHERE id=?',id);
-  if (existing?.state==='published') return {snapshotId:id,next:existing.next_seq,published:true,stats:parse(existing).stats};
+  // A retry can change the envelope time. Replaying A after B, however,
+  // needs a new generation so the A -> B membership intervals stay intact.
+  const payloadId = sha256(JSON.stringify({...meta,generatedAt:null}));
+  const idForBase = base => base ? sha256(JSON.stringify([base,payloadId])) : payloadId;
   const current = await first(db,'SELECT s.* FROM snapshots s JOIN current_snapshots c ON c.snapshot_id=s.id WHERE c.kind=?',kind);
+  if (current && (current.id===payloadId || current.id===idForBase(current.base_id))) {
+    return {snapshotId:current.id,next:current.next_seq,published:true,stats:parse(current).stats};
+  }
   if (current && meta.generatedAt<=current.generated) fail(409,'stale_snapshot','A newer complete snapshot already exists');
   if (current?.entries && !meta.stats.entries && !meta.allowEmpty) fail(409,'empty_snapshot','Empty replacement needs explicit acknowledgement');
+  const baseId = current?.id ?? null;
+  const nextId = idForBase(baseId);
+  // An upload started before base-scoped IDs may still be in progress.
+  const existing = await first(db,"SELECT id,next_seq FROM snapshots WHERE id IN (?,?) AND base_id IS ? AND state='staging'",nextId,payloadId,baseId);
+  const id = existing?.id ?? nextId;
   now=Math.max(now,(current?.created??0)+1);
   const data = JSON.stringify({...meta,metricsSnapshot:new Date(now).toISOString(),snapshotId:id});
   await batch(db,[
+    guard(db,'(SELECT snapshot_id FROM current_snapshots WHERE kind=?) IS ?',kind,baseId),
     s(db,`INSERT INTO ingest_locks VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms WHERE ingest_locks.until_ms<=? OR ingest_locks.holder=excluded.holder`,kind,id,now+120000,now),
     guard(db,'EXISTS(SELECT 1 FROM ingest_locks WHERE kind=? AND holder=?)',kind,id),
-    s(db,`INSERT OR IGNORE INTO snapshots(id,kind,state,base_id,created,generated,data,expected_count,expected_chain,chain) VALUES(?,?,'staging',?,?,?,?,?,?,?)`,id,kind,current?.id??null,now,meta.generatedAt,data,meta.stats.entries+meta.stats.issues+meta.releases,meta.chain,ZERO)
+    s(db,`INSERT OR IGNORE INTO snapshots(id,kind,state,base_id,created,generated,data,expected_count,expected_chain,chain) VALUES(?,?,'staging',?,?,?,?,?,?,?)`,id,kind,baseId,now,meta.generatedAt,data,meta.stats.entries+meta.stats.issues+meta.releases,meta.chain,ZERO)
   ]);
   return {snapshotId:id,next:existing?.next_seq??0,published:false};
 }

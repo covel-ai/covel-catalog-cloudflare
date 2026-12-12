@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '@covel/catalog-kit/hash';
 import { setup,entry,catalog,policy,secrets } from './helpers.mjs';
+import worker from '../src/worker.mjs';
 import { publicationManifest } from '../scripts/publish.mjs';
 const stamp=n=>new Date(Date.parse('2026-10-29T12:00:00Z')+n*1000).toISOString();
 const key=entry().key;
@@ -23,6 +24,9 @@ test('real workerd D1: uninitialized fail-closed, atomic publication, indexed se
   assert.equal((await h.raw('/v1/catalog')).data.total,30);
   await assert.rejects(ingest.json(`/admin/snapshots/plugins/${start.snapshotId}/finish`,{data:{}}));
   await ingest.json(`/admin/snapshots/plugins/${start.snapshotId}/records/0`,{data:staged.records[0]});
+  const resumed=await ingest.json('/admin/snapshots/plugins',{data:{...staged.manifest,generatedAt:stamp(2)}});
+  assert.equal(resumed.snapshotId,start.snapshotId);
+  assert.equal(resumed.next,1);
   await ingest.json(`/admin/snapshots/plugins/${start.snapshotId}/finish`,{data:{}});
   const next=await h.raw(`/v1/catalog?sort=stars&cursor=${encodeURIComponent(oldCursor)}`);assert.equal(next.data.items.length,6);assert.equal(next.data.snapshotId,receipt.snapshotId);
   await h.policy(policy([],2));assert.equal((await h.raw(`/v1/catalog?sort=stars&cursor=${encodeURIComponent(oldCursor)}`)).status,409);
@@ -60,6 +64,63 @@ test('real workerd R2: durable single flight, fenced upload, atomic tickets, Ran
   await h.policy(policy([],3));await h.unblockGitHub();assert.equal((await h.mf.dispatchFetch(ready.data.url)).status,200);
   h.setRepository({id:42,private:true,owner:{id:7}});await h.unblockGitHub();assert.equal((await h.mf.dispatchFetch(ready.data.url)).status,410);
   assert.equal((await h.db.prepare('SELECT requests FROM counters WHERE entry_key=?').bind(key).first()).requests,1);
+});
+
+test('a poll racing artifact completion issues one ticket without a spurious recovery error',async t=>{
+  const h=await setup(t);await h.policy();await h.publish(catalog());
+  const {revisionId}=(await h.raw('/v1/catalog')).data.items[0];
+  const input={key,revisionId,idempotencyKey:'concurrent-completion-001'};
+  assert.equal((await h.raw('/v1/downloads','POST',input)).status,202);
+  const lease=await h.client(secrets.RUNNER_TOKEN).json('/internal/claim',{data:{}});
+  const base=`/internal/jobs/${lease.job.id}`,job=h.client(lease.leaseToken);
+  const bytes=Buffer.from('PK fixture'),hash=sha256(bytes);
+  await job.json(`${base}/artifact/${hash}`,{method:'PUT',bytes});
+  const artifact={artifactSha256:hash,contentHash:'c'.repeat(64),hashScheme:'covel-package-v1',packagerVersion:'covel-zip-v1',size:bytes.length,filename:'demo.zip'};
+  // Complete the real transaction just after the first cache miss.
+  let completed=false;
+  const DB={
+    batch:queries=>h.db.batch(queries),
+    prepare(sql){
+      const query=h.db.prepare(sql);
+      if(completed||!sql.includes('FROM prepared_artifacts'))return query;
+      return {bind:(...args)=>({first:async()=>{
+        const row=await query.bind(...args).first();
+        assert.equal(row,null);
+        await job.json(`${base}/complete-artifact`,{data:artifact});
+        completed=true;
+        return row;
+      }})};
+    }
+  };
+  const GITHUB={fetch:async()=>Response.json({id:42,private:false,owner:{id:7}})};
+  const request=new Request('https://api.covel.cc/v1/downloads',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)});
+  const response=await worker.fetch(request,{DB,BUCKET:h.bucket,GITHUB,...secrets,PUBLIC_URL:'https://api.covel.cc'},{waitUntil(){}});
+  assert.equal(completed,true);
+  assert.equal(response.status,200);
+  const ticket=await response.json();
+  await h.unblockGitHub();
+  assert.equal((await h.raw('/v1/downloads','POST',input)).data.url,ticket.url);
+  assert.equal((await h.db.prepare('SELECT requests FROM counters WHERE entry_key=?').bind(key).first()).requests,1);
+});
+
+test('unarchiving the same revision restores its download and preserves the original commit',async t=>{
+  const h=await setup(t);await h.policy();
+  await h.publish(catalog([entry({status:'archived'})]));
+  const detail=async()=> (await h.raw('/v1/entries/'+encodeURIComponent(key))).data;
+  const original=await detail();
+  const input={key,revisionId:original.revisionId,idempotencyKey:'unarchive-request-001'};
+  const download=()=>h.raw('/v1/downloads','POST',input);
+  assert.equal((await download()).status,409);
+  await h.publish(catalog([entry({commitSha:'e'.repeat(40)})],{generatedAt:stamp(1)}));
+  assert.equal((await detail()).revisionId,original.revisionId);
+  assert.equal((await download()).status,202);
+  const claim=await h.client(secrets.RUNNER_TOKEN).json('/internal/claim',{data:{}});
+  assert.equal(claim.job.payload.entry.status,'indexed');
+  assert.equal(claim.job.payload.entry.commitSha,original.commitSha);
+  const history=await h.raw('/v1/entries/'+encodeURIComponent(key)+'/versions');
+  assert.equal(history.data[0].metadata.status,'indexed');
+  await h.publish(catalog([entry({status:'archived',fetchedAt:stamp(2)})],{generatedAt:stamp(2)}));
+  assert.equal((await download()).status,409);
 });
 
 test('lease expiry, retries, shared budget and independent kind publication are durable',async t=>{
@@ -122,8 +183,16 @@ test('incremental rows, append-only release conflicts, tag movement and removal 
   assert.equal((await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).status,404);
   assert.equal((await h.raw('/v1/catalog')).data.items[0].key,moved.key);
   assert.ok((await h.db.prepare('SELECT count(*) n FROM revisions').first()).n>=4);
-  await h.publish(catalog([entry()],{generatedAt:stamp(5)}));
-  assert.equal((await h.raw('/v1/catalog')).data.total,1,'a removed package can return with its original identity');
+  const receipt=await h.publish(catalog([entry()],{generatedAt:stamp(5)}));
+  const restored=(await h.raw('/v1/catalog')).data;
+  assert.equal(restored.total,1,'a removed package can return with its original identity');
+  assert.equal(restored.items[0].key,key);
+  assert.equal(restored.snapshotId,receipt.snapshotId);
+  assert.notEqual(restored.snapshotId,first.snapshotId);
+  const retry=await h.publish(catalog([entry()],{generatedAt:stamp(6)}));
+  assert.equal(retry.snapshotId,restored.snapshotId);
+  assert.equal(retry.published,true);
+  await assert.rejects(h.publish(catalog([moved],{generatedAt:stamp(4)})),e=>e.status===409);
 });
 
 test('all policy dimensions gate cached artifacts and old versions, and missing/expired policy fails closed',async t=>{
