@@ -1,4 +1,4 @@
-import { fail, ruleFor, validatePolicy, queryOptions, selectUpdate } from '@covel/catalog-kit/core';
+import { fail, ruleFor, validatePolicy, queryOptions, revisionStatus, selectUpdate } from '@covel/catalog-kit/core';
 import { PACKAGER_VERSION } from '@covel/catalog-kit/hash';
 import { first, all, run, statement as s, guard, batch, parse, sha256, token, sign, unsign } from './util.mjs';
 
@@ -39,8 +39,9 @@ export class Store {
     const revision=parse(await first(this.db,'SELECT data FROM revisions WHERE id=? AND entry_key=?',id??current.revisionId,key));
     if(!revision) fail(404,'revision_not_found','Version is unavailable');
     if(revision.conflict) fail(409,'version_conflict','This revision conflicts with a published version');
-    if(revision.entry.status!=='indexed') fail(409,'not_distributable','Revision metadata is incomplete');
-    revision.entry={...revision.entry,ownerId:current.ownerId,repository:current.repository,repositoryUrl:current.repositoryUrl};
+    const status=revisionStatus(revision,current);
+    if(status!=='indexed') fail(409,'not_distributable','Revision metadata is incomplete');
+    revision.entry={...revision.entry,status,ownerId:current.ownerId,repository:current.repository,repositoryUrl:current.repositoryUrl};
     await this.allowed(revision.entry);
     return {...revision,_snapshotId:currentRow.snapshot_id};
   }
@@ -51,7 +52,8 @@ export class Store {
       (SELECT json_group_array(json(data)) FROM (SELECT data FROM observations WHERE revision_id=r.id ORDER BY rowid DESC LIMIT 200)) observations
       FROM revisions r WHERE entry_key=? ORDER BY created DESC,id LIMIT 200`,key);
     return rows.map((row)=>{
-      const r=parse(row),artifacts=JSON.parse(row.artifacts),a=artifacts[0],{covelVersion,license,readmeUrl,status}=r.entry;
+      const r=parse(row),artifacts=JSON.parse(row.artifacts),a=artifacts[0],{covelVersion,license,readmeUrl}=r.entry;
+      const status=revisionStatus(r,current);
       return {...r,entry:undefined,contentHash:a?.contentHash??r.contentHash,hashScheme:a?.hashScheme??r.hashScheme,
         metadata:{covelVersion,license,readmeUrl,status},blocked:Boolean(ruleFor({...r.entry,ownerId:current.ownerId},a,policy)),
         artifacts:artifacts.map(({storageKey,...a})=>a),observations:JSON.parse(row.observations)};
