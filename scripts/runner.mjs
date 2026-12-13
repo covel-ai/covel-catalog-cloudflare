@@ -38,7 +38,7 @@ export function coordinatedFetch(client,jobPath,fetchImpl=fetch,authenticated=fa
 }
 export async function executeJob({url,claim,githubToken,fetchImpl=fetch,cacheDir='.cache/runner'}) {
   const {job,leaseToken}=claim,client=apiClient({url,token:leaseToken,fetchImpl}),base=`/internal/jobs/${job.id}`;
-  let lost=false;
+  let lost=false,stage=job.type;
   const timer=setInterval(()=>client.json(`${base}/heartbeat`,{data:{}}).catch(()=>{lost=true;}),30000);timer.unref();
   const checkedFetch=async(...args)=>{if(lost)throw new Error('Task lease was lost');return coordinatedFetch(client,base,fetchImpl,Boolean(githubToken))(...args);};
   const get=createGitHubClient({token:githubToken,fetchImpl:checkedFetch,cache:diskCache(path.join(cacheDir,'github')),maxRequests:850,maxWaitMs:10000});
@@ -47,8 +47,22 @@ export async function executeJob({url,claim,githubToken,fetchImpl=fetch,cacheDir
       const packager=createPackager({get,cacheDir:path.join(cacheDir,'artifacts'),maxConcurrent:1,validatePackage:async(kind,files,entry)=>kind==='plugins'?validatePluginPackage(files,entry):validateWorldPackage(files,entry)});
       const artifact=await packager.prepare(job.payload.entry);
       const bytes=await readFile(path.join(cacheDir,'artifacts',artifact.storageKey));
-      await client.json(`${base}/artifact/${artifact.artifactSha256}`,{method:'PUT',bytes,headers:{'Content-Type':'application/zip'}});
-      await client.json(`${base}/complete-artifact`,{data:artifact});
+      // Only replay these two fenced operations. Uploads use the ZIP hash,
+      // and the completion transaction consumes the lease exactly once.
+      const send=async(path,options)=>{
+        try {return await client.json(path,options);}
+        catch(error){
+          if(lost||error.status!==500||error.code!=='request_failed')throw error;
+          console.warn(JSON.stringify({jobId:job.id,stage,state:'retrying',status:error.status}));
+          await wait(1000);
+          if(lost)throw error;
+          return client.json(path,options);
+        }
+      };
+      stage='upload';
+      await send(`${base}/artifact/${artifact.artifactSha256}`,{method:'PUT',bytes,headers:{'Content-Type':'application/zip'}});
+      stage='complete-artifact';
+      await send(`${base}/complete-artifact`,{data:artifact});
     }else if(job.type==='collect'){
       const {config,overrides=[]}=JSON.parse(await readFile(new URL(`../catalog/${job.kind}.json`,import.meta.url),'utf8'));let receipt;
       await collectCatalog({kind:job.kind,config,overrides,get,checkpoint:remoteCheckpoint(client,`${base}/checkpoint/round`),releaseCheckpoint:remoteCheckpoint(client,`${base}/checkpoint/releases`),onComplete:async(catalog,releases)=>{
@@ -61,7 +75,7 @@ export async function executeJob({url,claim,githubToken,fetchImpl=fetch,cacheDir
     const retryable=e.status===429||e.status>=500||e.name==='GitHubError';
     await client.json(`${base}/fail`,{data:{retryable,code:e.status===429?'github_budget':job.type==='collect'?'collection_failed':'preparation_failed'}}).catch(()=>{});
     // Do not emit transport bodies, headers, archive data, or credential-bearing errors.
-    console.error(JSON.stringify({jobId:job.id,state:'failed',retryable,diagnostic:e instanceof MetadataError||e instanceof GitHubError?e.message.slice(0,300):e.code??'transport_or_storage_error'}));throw new Error('Trusted task failed; checkpoint and previous snapshot retained');
+    console.error(JSON.stringify({jobId:job.id,stage,status:e.status,state:'failed',retryable,diagnostic:e instanceof MetadataError||e instanceof GitHubError?e.message.slice(0,300):e.code??'transport_or_storage_error'}));throw new Error('Trusted task failed; checkpoint and previous snapshot retained');
   }finally{clearInterval(timer);}
 }
 export async function run({url=process.env.CATALOG_API_URL,token=process.env.CATALOG_RUNNER_TOKEN,githubToken=process.env.GITHUB_TOKEN,collect=false,maxJobs=10}={}) {

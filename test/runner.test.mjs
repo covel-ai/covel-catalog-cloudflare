@@ -9,7 +9,7 @@ import { fingerprintTree,sha256 } from '@covel/catalog-kit/hash';
 import { executeJob } from '../scripts/runner.mjs';
 import { setup,entry,catalog,secrets } from './helpers.mjs';
 
-test('Actions runner builds only selected world bytes with the canonical packager and streams verified R2 ZIP',async t=>{
+async function artifactFixture(t,intercept) {
   const h=await setup(t);await h.policy();
   const files={'worlds/demo/world.yaml':Buffer.from('schemaVersion: "1.0"\nid: demo\nversion: 1.0.0\nname: Demo\nsummary: A story\ndefaultLocale: en-US\nsupportedLocales: [en-US]\n'),'worlds/demo/WORLD.md':Buffer.from('# Demo\n'),'other-package/DO-NOT-INCLUDE.txt':Buffer.from('not this package')};
   const tree=Object.entries(files).map(([path,data])=>({path,type:'blob',mode:'100644',size:data.length,sha:createHash('sha1').update(`blob ${data.length}\0`).update(data).digest('hex')}));
@@ -27,6 +27,10 @@ test('Actions runner builds only selected world bytes with the canonical package
       // The production gate enforces a one-second interval; this deterministic
       // transport fixture advances the gate without slowing down offline tests.
       if(url.pathname.endsWith('/github/reserve'))await h.unblockGitHub();
+      if(intercept){
+        const response=await intercept(url,init,h);
+        if(response)return response;
+      }
       return h.fetchImpl(url,init);
     }
     assert.equal(url.origin,'https://api.github.com');
@@ -38,13 +42,55 @@ test('Actions runner builds only selected world bytes with the canonical package
     else assert.fail(`Unexpected GitHub route ${url.pathname}`);
     return Response.json(value);
   };
-  await executeJob({url:'https://api.covel.cc',claim,githubToken:'test-only-not-a-secret',fetchImpl,cacheDir});
+  return {h,request,files,execute:()=>executeJob({url:'https://api.covel.cc',claim,githubToken:'test-only-not-a-secret',fetchImpl,cacheDir})};
+}
+
+test('Actions runner builds only selected world bytes with the canonical packager and streams verified R2 ZIP',async t=>{
+  const {h,request,files,execute}=await artifactFixture(t);
+  await execute();
   await h.unblockGitHub();const ready=await h.raw('/v1/downloads','POST',request);assert.equal(ready.status,200,JSON.stringify(ready));
   await h.unblockGitHub();const response=await h.mf.dispatchFetch(ready.data.url),zip=Buffer.from(await response.arrayBuffer());
   assert.equal(sha256(zip),ready.data.artifact.artifactSha256);
   const unpacked=unzipSync(zip);assert.deepEqual(Object.keys(unpacked).sort(),['WORLD.md','world.yaml']);
   assert.deepEqual(Buffer.from(unpacked['WORLD.md']),files['worlds/demo/WORLD.md']);
   assert.equal((await h.db.prepare('SELECT requests FROM counters').first()).requests,1);
+});
+
+test('a transient Worker failure retries the same ZIP and completion under one lease',async t=>{
+  let uploads=0,completions=0;
+  const {h,execute}=await artifactFixture(t,async(url,init,host)=>{
+    if(url.pathname.includes('/artifact/')&&++uploads===1){
+      // The ZIP arrived, but the runner got an error instead of the receipt.
+      const uploaded=await host.fetchImpl(url,init);
+      assert.equal(uploaded.status,200);
+      await uploaded.arrayBuffer();
+      return Response.json({code:'request_failed'},{status:500});
+    }
+    if(url.pathname.endsWith('/complete-artifact')&&++completions===1)
+      return Response.json({code:'request_failed'},{status:500});
+  });
+  assert.equal((await execute()).state,'done');
+  assert.equal(uploads,2);
+  assert.equal(completions,2);
+  assert.equal((await h.db.prepare('SELECT count(*) n FROM object_reservations').first()).n,1);
+  assert.equal((await h.db.prepare('SELECT attempts FROM jobs').first()).attempts,1);
+  assert.equal((await h.db.prepare('SELECT count(*) n FROM artifacts').first()).n,1);
+});
+
+for(const [status,code,expectedCalls,expectedState] of [
+  [500,'request_failed',2,'queued'],
+  [409,'content_conflict',1,'failed'],
+]) test(`an upload that keeps returning ${status} fails visibly after ${expectedCalls} call(s)`,async t=>{
+  let calls=0;
+  const {h,execute}=await artifactFixture(t,url=>{
+    if(!url.pathname.includes('/artifact/'))return;
+    calls++;
+    return Response.json({code},{status});
+  });
+  await assert.rejects(execute,/Trusted task failed/);
+  assert.equal(calls,expectedCalls);
+  assert.equal((await h.db.prepare('SELECT state FROM jobs').first()).state,expectedState);
+  assert.equal((await h.db.prepare('SELECT count(*) n FROM artifacts').first()).n,0);
 });
 
 test('collection runner resumes durable checkpoints and a lost shard acknowledgement without exposing a partial snapshot',async t=>{
