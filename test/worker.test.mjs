@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sha256 } from '@covel/catalog-kit/hash';
+import { PACKAGER_VERSION, sha256 } from '@covel/catalog-kit/hash';
 import { setup,entry,catalog,policy,secrets } from './helpers.mjs';
 import worker from '../src/worker.mjs';
 import { publicationManifest } from '../scripts/publish.mjs';
@@ -49,7 +49,7 @@ test('real workerd R2: durable single flight, fenced upload, atomic tickets, Ran
   const bytes=Buffer.from('PK synthetic archive bytes for storage gate tests'),hash=sha256(bytes);
   await assert.rejects(job.json(`${base}/artifact/${'e'.repeat(64)}`,{method:'PUT',bytes}));
   await job.json(`${base}/artifact/${hash}`,{method:'PUT',bytes});
-  const artifact={artifactSha256:hash,contentHash:'c'.repeat(64),hashScheme:'covel-package-v1',packagerVersion:'covel-zip-v1',size:bytes.length,filename:'demo.zip'};
+  const artifact={artifactSha256:hash,contentHash:'c'.repeat(64),hashScheme:'covel-package-v1',packagerVersion:PACKAGER_VERSION,size:bytes.length,filename:'demo.zip'};
   await job.json(`${base}/complete-artifact`,{data:artifact});
   await h.unblockGitHub();const ready=await h.raw('/v1/downloads','POST',input);assert.equal(ready.status,200,JSON.stringify(ready));
   const retried=await h.raw('/v1/downloads','POST',input);assert.equal(retried.status,200);assert.equal(retried.data.url,ready.data.url);
@@ -75,7 +75,7 @@ test('a poll racing artifact completion issues one ticket without a spurious rec
   const base=`/internal/jobs/${lease.job.id}`,job=h.client(lease.leaseToken);
   const bytes=Buffer.from('PK fixture'),hash=sha256(bytes);
   await job.json(`${base}/artifact/${hash}`,{method:'PUT',bytes});
-  const artifact={artifactSha256:hash,contentHash:'c'.repeat(64),hashScheme:'covel-package-v1',packagerVersion:'covel-zip-v1',size:bytes.length,filename:'demo.zip'};
+  const artifact={artifactSha256:hash,contentHash:'c'.repeat(64),hashScheme:'covel-package-v1',packagerVersion:PACKAGER_VERSION,size:bytes.length,filename:'demo.zip'};
   // Complete the real transaction just after the first cache miss.
   let completed=false;
   const DB={
@@ -199,7 +199,7 @@ test('all policy dimensions gate cached artifacts and old versions, and missing/
   const h=await setup(t);await h.policy();await h.publish(catalog());
   const original=(await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).data;
   const bytes=Buffer.from('PK policy fixture'),digest=sha256(bytes),storageKey=`artifacts/${digest}.zip`;
-  const artifact={artifactSha256:digest,contentHash:'c'.repeat(64),packagerVersion:'covel-zip-v1',hashScheme:'covel-package-v1',size:bytes.length,filename:'policy.zip',storageKey};
+  const artifact={artifactSha256:digest,contentHash:'c'.repeat(64),packagerVersion:PACKAGER_VERSION,hashScheme:'covel-package-v1',size:bytes.length,filename:'policy.zip',storageKey};
   await h.bucket.put(storageKey,bytes,{sha256:digest,customMetadata:{sha256:digest}});
   await h.db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?)').bind(original.revisionId,artifact.packagerVersion,digest,JSON.stringify(artifact),Date.now()).run();
   const input={key,revisionId:original.revisionId,idempotencyKey:'policy-request-000001'};
