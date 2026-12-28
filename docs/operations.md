@@ -33,7 +33,7 @@ Set local `PUBLIC_URL` to `http://127.0.0.1:8787` in a local Wrangler config whe
 3. Apply `npx wrangler d1 migrations apply catalog --remote`. Review migration changes before every upgrade. This is a schema operation; the manual deployment workflow does not silently migrate a production ledger.
 4. Add the Worker secrets below with `wrangler secret put NAME` or a secret manager's private file delivery. Use distinct random values of at least 32 characters. Do not print them in terminal output, chats, frontend builds or Actions logs.
 5. Run local/CI acceptance, then `npm run deploy`. Configure `api.covel.cc` as a Worker Custom Domain on the authorized zone, e.g. a reviewed `routes: [{"pattern":"api.covel.cc","custom_domain":true}]` entry in Wrangler. `workers_dev` and preview URLs stay disabled. DNS/custom-domain setup is not performed by this repository's build.
-6. Review an initial policy: copy `catalog/policy.example.json` to `catalog/policy.json`, set a strictly increasing sequence and current issuance/expiry, review rules, commit it, then publish using the separate policy workflow or `node scripts/policy.mjs catalog/policy.json`. The example is intentionally expired; it cannot open downloads accidentally. Renew policy before expiry.
+6. Copy `catalog/policy.example.json` to `catalog/policy.json`, review the rules, set sequence 1 for an empty database and issue a 30-day policy starting now. Commit it and run **Publish reviewed policy** on `main` or use `node scripts/policy.mjs catalog/policy.json`. The example is intentionally expired. Confirm the deployment lists the daily `37 3 * * *` Cron Trigger.
 7. Configure the runner environment and dispatch the trusted task workflow once. Inspect `/admin/status` with the ops credential, a publication receipt, both `/v1/catalog?kind=…` responses, a pending task, its ready ticket, ZIP hash and a policy revoke/restore exercise before opening the public sites.
 8. Coordinate both content repositories' kit upgrade and site build. Set their `VITE_CATALOG_API=https://api.covel.cc`. This session does not modify or push those repositories.
 
@@ -56,6 +56,14 @@ The runner uses the repository's read-only `github.token` if no separately confi
 Actions schedules the durable queue every five minutes and collection at `17 */6 * * *`. Pushes changing collection inputs also enqueue a round. A manual dispatch collects and drains pending work. GitHub can delay scheduled workflows, and can disable schedules on inactive public repositories; monitor it. Optional Worker dispatch acceleration uses the fixed repository/workflow/ref configuration and a D1 five-minute dispatch gate. It sends no package data as executable workflow input. The schedule remains the durable recovery trigger if dispatch fails. `ACTIONS_REF` must name the protected deployment branch; there is no caller-selected source ref.
 
 All workflow actions use full reviewed commit SHAs. PR CI receives no deployment/runner/policy secrets. The runner executes only trusted default-branch code; content repositories supply manifests and blobs as data, never executable Actions steps. Concurrency in Actions is an additional limit; D1 leases and fencing are the authority across independent runners and Workers.
+
+## Policy renewal and recovery
+
+The Worker checks D1 daily at 03:37 UTC. With seven days or less remaining on a valid policy, it publishes the same rules for 30 days from the check and logs `policy_renewed` with the new sequence and expiry. It skips maintenance and never reads rule changes from GitHub. Verify the trigger in Cloudflare after deployment and investigate failed runs or an expiry still inside the renewal window after a daily check. Check `GET /v1/policy` and both `/v1/catalog?kind=…` responses even when `/healthz` is green.
+
+For manual changes, compare the reviewed rules with the live policy and increment the **live** sequence. Automatic renewal leaves the file in Git unchanged. If the policy is missing or expired, use the policy sequence from authenticated `GET /admin/status` and the last reviewed rules. Publish a fresh policy using step 6 with a higher sequence. Recheck the public endpoints and rerun any Pages deployments that failed their policy preflight.
+
+To disable renewal, set `triggers.crons` to `[]` in `wrangler.jsonc` and redeploy the Worker. Resume manual renewal before the current policy expires. Keep the D1 ledger intact.
 
 ## Observation and bounded retry
 

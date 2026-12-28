@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { PACKAGER_VERSION, sha256 } from '@covel/catalog-kit/hash';
 import { setup,entry,catalog,policy,secrets } from './helpers.mjs';
+import { Store } from '../src/store.mjs';
 import worker from '../src/worker.mjs';
 import { publicationManifest } from '../scripts/publish.mjs';
 const stamp=n=>new Date(Date.parse('2026-10-29T12:00:00Z')+n*1000).toISOString();
@@ -195,6 +197,66 @@ test('incremental rows, append-only release conflicts, tag movement and removal 
   await assert.rejects(h.publish(catalog([moved],{generatedAt:stamp(4)})),e=>e.status===409);
 });
 
+test('scheduled renewal keeps the live rules and both snapshots, even on repeat delivery',async t=>{
+  const h = await setup(t);
+  const {triggers} = JSON.parse(await readFile('wrangler.jsonc','utf8'));
+  const service = await h.mf.getWorker('primary');
+  const tick = async () => {
+    for (const cron of triggers.crons) assert.equal((await service.scheduled({cron})).outcome,'ok');
+  };
+  const rules = [{id:'deny',kind:'plugins',repositoryId:42,reason:'withdrawn',createdAt:stamp(0)}];
+  await h.policy(policy(rules,12));
+  const plugins = await h.publish(catalog());
+  const worlds = await h.publish(catalog([entry({kind:'worlds'})],{kind:'worlds',topics:['covel-world']}));
+
+  await h.db.prepare("UPDATE settings SET value='1' WHERE key='maintenance'").run();
+  await tick();
+  await h.db.prepare("UPDATE settings SET value='0' WHERE key='maintenance'").run();
+  assert.equal((await h.raw('/v1/policy')).data.sequence,12);
+  await tick();
+  const renewed = (await h.raw('/v1/policy')).data;
+  assert.equal(renewed.sequence,13);
+  assert.deepEqual(renewed.rules,rules);
+  assert.equal(Date.parse(renewed.expiresAt) - Date.parse(renewed.issuedAt), 30 * 86_400_000);
+  await tick();
+  assert.deepEqual((await h.raw('/v1/policy')).data,renewed);
+  for (const [kind,snapshot,total] of [['plugins',plugins,0],['worlds',worlds,1]]) {
+    const {status,data} = await h.raw('/v1/catalog?kind='+kind);
+    assert.equal(status,200);
+    assert.equal(data.snapshotId,snapshot.snapshotId);
+    assert.equal(data.total,total);
+  }
+});
+
+test('renewal checks the seven-day boundary and respects concurrent maintenance and review',async t=>{
+  const h = await setup(t), day = 86_400_000, now = Date.now();
+  const storeAt = (time, db=h.db) => new Store(db,secrets.CURSOR_SECRET,()=>time);
+  await assert.rejects(storeAt(now).renewPolicy(),{code:'policy_unavailable'});
+  const initial = {...policy([],5),expiresAt:new Date(now+10*day).toISOString()};
+  await h.policy(initial);
+  await assert.rejects(storeAt(now+10*day).renewPolicy(),{code:'policy_unavailable'});
+  await storeAt(now+3*day-1).renewPolicy();
+  assert.deepEqual((await h.raw('/v1/policy')).data,initial);
+
+  const beforeWrite = action => ({
+    prepare: sql => h.db.prepare(sql),
+    async batch(statements) {
+      await action();
+      return h.db.batch(statements);
+    }
+  });
+  const maintenance = beforeWrite(()=>h.db.prepare("UPDATE settings SET value='1' WHERE key='maintenance'").run());
+  await assert.rejects(storeAt(now+3*day,maintenance).renewPolicy(),{code:'state_changed'});
+  await h.db.prepare("UPDATE settings SET value='0' WHERE key='maintenance'").run();
+  const renewed = await storeAt(now+3*day).renewPolicy();
+  assert.equal(renewed.sequence,6);
+
+  const manual = policy([{id:'withdraw',ownerId:7,reason:'reviewed',createdAt:stamp(0)}],7);
+  const review = beforeWrite(()=>h.policy(manual));
+  await assert.rejects(storeAt(Date.parse(renewed.expiresAt)-day,review).renewPolicy(),{code:'state_changed'});
+  assert.deepEqual((await h.raw('/v1/policy')).data,manual);
+});
+
 test('all policy dimensions gate cached artifacts and old versions, and missing/expired policy fails closed',async t=>{
   const h=await setup(t);await h.policy();await h.publish(catalog());
   const original=(await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).data;
@@ -204,7 +266,6 @@ test('all policy dimensions gate cached artifacts and old versions, and missing/
   await h.db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?)').bind(original.revisionId,artifact.packagerVersion,digest,JSON.stringify(artifact),Date.now()).run();
   const input={key,revisionId:original.revisionId,idempotencyKey:'policy-request-000001'};
   const ready=await h.raw('/v1/downloads','POST',input);assert.equal(ready.status,200);
-  const {Store}=await import('../src/store.mjs');
   const tickets=await Promise.all(Array.from({length:12},()=>new Store(h.db,secrets.CURSOR_SECRET).issueTicket(key,original.revisionId,artifact,'parallel-ticket-request-0001')));
   assert.equal(new Set(tickets.map(r=>r.ticket.token)).size,1);
   assert.equal((await h.db.prepare('SELECT requests FROM counters').first()).requests,2);

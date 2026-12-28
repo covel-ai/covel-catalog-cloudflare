@@ -17,7 +17,7 @@ npm test
 - [架构、事务与授权边界](docs/architecture.md)
 - [部署、环境变量、队列运维与可重复恢复](docs/operations.md)
 - [费用、免费额度与容量边界](docs/costs.md)
-- [通过 GitHub 管理黑名单](docs/policy.md)
+- [目录策略自动续期与黑名单管理](docs/policy.md)
 - [上游变更与两个消费端接入](docs/consumers.md)
 - [本地及 CI 验收记录](docs/validation.md)
 

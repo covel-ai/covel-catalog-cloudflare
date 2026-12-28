@@ -152,6 +152,12 @@ async function handle(request,env,ctx) {
   fail(404,'not_found','Unknown directory endpoint');
 }
 export default {
+  async scheduled(_controller, env) {
+    const maintenance = await first(env.DB, "SELECT value FROM settings WHERE key='maintenance'");
+    if (maintenance?.value !== '0') return;
+    const renewed = await new Store(env.DB, env.CURSOR_SECRET).renewPolicy();
+    if (renewed) console.log(JSON.stringify({ event: 'policy_renewed', sequence: renewed.sequence, expiresAt: renewed.expiresAt }));
+  },
   async fetch(request,env,ctx) {
     const origin=request.headers.get('origin'),allowed=(env.ALLOWED_ORIGINS??'').split(',');let response;
     try {

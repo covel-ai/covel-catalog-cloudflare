@@ -2,6 +2,8 @@ import { fail, ruleFor, validatePolicy, queryOptions, revisionStatus, selectUpda
 import { PACKAGER_VERSION } from '@covel/catalog-kit/hash';
 import { first, all, run, statement as s, guard, batch, parse, sha256, token, sign, unsign } from './util.mjs';
 
+const DAY_MS = 86_400_000;
+
 export class Store {
   constructor(db,secret,now=()=>Date.now()) { this.db=db;this.secret=secret;this.now=now; }
   async policy() {
@@ -9,13 +11,29 @@ export class Store {
     if(!row || row.expires<=this.now()) fail(503,'policy_unavailable','Current directory policy is unavailable or expired');
     return parse(row);
   }
-  async publishPolicy(input) {
+  async renewPolicy() {
+    const now = this.now();
+    const current = validatePolicy(await this.policy(), now);
+    if (Date.parse(current.expiresAt) > now + 7 * DAY_MS) return;
+
+    const issuedAt = new Date(now).toISOString();
+    const sequence = current.sequence + 1;
+    // Recheck both conditions inside the write batch in case a review or backup started.
+    return this.publishPolicy({
+      ...current, sequence, version: `renewal-${issuedAt.slice(0, 10)}-${sequence}`,
+      issuedAt, expiresAt: new Date(now + 30 * DAY_MS).toISOString()
+    }, [
+      this.policyGuard(current),
+      guard(this.db, "(SELECT value FROM settings WHERE key='maintenance')='0'")
+    ]);
+  }
+  async publishPolicy(input,guards=[]) {
     const p=validatePolicy(input,this.now());
     // Small-user service bound keeps validation within the free CPU budget.
     if(p.rules.length>100) fail(413,'policy_limit','This deployment supports at most 100 active rules per policy');
     const data=JSON.stringify(p),last=await first(this.db,'SELECT * FROM policies ORDER BY sequence DESC LIMIT 1');
     if(last?.sequence===p.sequence && last.data===data) return p;
-    await batch(this.db,[guard(this.db,'COALESCE((SELECT max(sequence) FROM policies),0)<?',p.sequence),
+    await batch(this.db,[...guards,guard(this.db,'COALESCE((SELECT max(sequence) FROM policies),0)<?',p.sequence),
       s(this.db,'INSERT INTO policies VALUES(?,?,?)',p.sequence,data,Date.parse(p.expiresAt)),
       s(this.db,`INSERT INTO policy_rules SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.kind'),json_extract(value,'$.repositoryId'),json_extract(value,'$.ownerId'),json_extract(value,'$.path'),json_extract(value,'$.commitSha'),json_extract(value,'$.contentHash'),json_extract(value,'$.artifactSha256'),json_extract(value,'$.reason') FROM json_each(?,'$.rules')`,p.sequence,data)]);
     return p;
