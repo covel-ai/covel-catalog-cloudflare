@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
-import { sha256 } from '@covel/catalog-kit/hash';
+import { PACKAGER_VERSION, sha256 } from '@covel/catalog-kit/hash';
 import { setup,entry,catalog,secrets } from './helpers.mjs';
 import { verifyBackup } from '../scripts/backup.mjs';
 const execute=promisify(execFile),root=process.cwd();
@@ -23,7 +23,7 @@ test('Wrangler SQL export plus private R2 backup restores exact counters, policy
   const detail=(await h.raw(`/v1/entries/${encodeURIComponent(entry().key)}`)).data;
   const bytes=Buffer.from('PK recovery fixture'),digest=sha256(bytes),key=`artifacts/${digest}.zip`;
   await h.bucket.put(key,bytes,{sha256:digest,customMetadata:{sha256:digest}});
-  const artifact={storageKey:key,artifactSha256:digest,contentHash:'c'.repeat(64),packagerVersion:'covel-zip-v1',hashScheme:'covel-package-v1',size:bytes.length,filename:'recovery.zip'};
+  const artifact={storageKey:key,artifactSha256:digest,contentHash:'c'.repeat(64),packagerVersion:PACKAGER_VERSION,hashScheme:'covel-package-v1',size:bytes.length,filename:'recovery.zip'};
   await h.db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?)').bind(detail.revisionId,artifact.packagerVersion,digest,JSON.stringify(artifact),Date.now()).run();
   const ticket=(await h.raw('/v1/downloads','POST',{key:entry().key,revisionId:detail.revisionId,idempotencyKey:'recovery-ticket-000001'})).data;
   assert.ok(ticket.url);

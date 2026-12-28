@@ -11,7 +11,8 @@ import { setup,entry,catalog,secrets } from './helpers.mjs';
 
 async function artifactFixture(t,intercept) {
   const h=await setup(t);await h.policy();
-  const files={'worlds/demo/world.yaml':Buffer.from('schemaVersion: "1.0"\nid: demo\nversion: 1.0.0\nname: Demo\nsummary: A story\ndefaultLocale: en-US\nsupportedLocales: [en-US]\n'),'worlds/demo/WORLD.md':Buffer.from('# Demo\n'),'other-package/DO-NOT-INCLUDE.txt':Buffer.from('not this package')};
+  const worldJson=JSON.stringify({version:'1.0.0',title:{en:'Demo'},summary:{en:'A story'},main:'official.narrator',plugins:['official.narrator','official.bookkeeper'],settings:{'official.narrator':{world:{file:{en:'world.en.md'}}}}});
+  const files={'worlds/demo/world.json':Buffer.from(worldJson),'worlds/demo/world.en.md':Buffer.from('# Demo\n'),'other-package/DO-NOT-INCLUDE.txt':Buffer.from('not this package')};
   const tree=Object.entries(files).map(([path,data])=>({path,type:'blob',mode:'100644',size:data.length,sha:createHash('sha1').update(`blob ${data.length}\0`).update(data).digest('hex')}));
   const blobs=new Map(tree.map(item=>[item.sha,files[item.path]]));
   const selected=entry({kind:'worlds',path:'worlds/demo',sourceTreeHash:fingerprintTree(tree,'worlds/demo')});
@@ -51,8 +52,8 @@ test('Actions runner builds only selected world bytes with the canonical package
   await h.unblockGitHub();const ready=await h.raw('/v1/downloads','POST',request);assert.equal(ready.status,200,JSON.stringify(ready));
   await h.unblockGitHub();const response=await h.mf.dispatchFetch(ready.data.url),zip=Buffer.from(await response.arrayBuffer());
   assert.equal(sha256(zip),ready.data.artifact.artifactSha256);
-  const unpacked=unzipSync(zip);assert.deepEqual(Object.keys(unpacked).sort(),['WORLD.md','world.yaml']);
-  assert.deepEqual(Buffer.from(unpacked['WORLD.md']),files['worlds/demo/WORLD.md']);
+  const unpacked=unzipSync(zip);assert.deepEqual(Object.keys(unpacked).sort(),['world.en.md','world.json']);
+  assert.deepEqual(Buffer.from(unpacked['world.en.md']),files['worlds/demo/world.en.md']);
   assert.equal((await h.db.prepare('SELECT requests FROM counters').first()).requests,1);
 });
 
