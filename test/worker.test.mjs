@@ -57,8 +57,16 @@ test('real workerd R2: durable single flight, fenced upload, atomic tickets, Ran
   const retried=await h.raw('/v1/downloads','POST',input);assert.equal(retried.status,200);assert.equal(retried.data.url,ready.data.url);
   assert.equal((await h.db.prepare('SELECT requests FROM counters WHERE entry_key=?').bind(key).first()).requests,1);
   const peer=await h.mf.getWorker('peer');
-  const range=await peer.fetch(ready.data.url,{headers:{range:'bytes=0-3'}});assert.equal(range.status,206);assert.deepEqual(Buffer.from(await range.arrayBuffer()),bytes.subarray(0,4));
-  const head=await h.mf.dispatchFetch(ready.data.url,{method:'HEAD'});assert.equal(head.status,200);assert.equal((await head.arrayBuffer()).byteLength,0);
+  const range = await peer.fetch(ready.data.url, { headers: { range: 'bytes=0-3' } });
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get('content-range'), `bytes 0-3/${bytes.length}`);
+  assert.equal(range.headers.get('content-length'), '4');
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), bytes.subarray(0, 4));
+  const head = await h.mf.dispatchFetch(ready.data.url, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(bytes.length));
+  assert.equal(head.headers.get('content-range'), null);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
   await h.policy(policy([{id:'deny',repositoryId:42,commitSha:entry().commitSha,reason:'withdrawn',createdAt:new Date().toISOString()}],2));
   assert.equal((await h.mf.dispatchFetch(ready.data.url)).status,410);
   assert.equal((await h.raw('/v1/catalog')).data.total,0);
