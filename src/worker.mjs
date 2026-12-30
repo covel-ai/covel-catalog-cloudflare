@@ -46,6 +46,65 @@ async function cachedArtifact(db,store,revision,id) {
   await attachArtifact(db,revision,artifact,policy,store);
   return artifact;
 }
+
+async function requestDownload(request, env, ctx, store) {
+  const { key, revisionId, idempotencyKey } = downloadSchema.parse(await body(request, 4096));
+  const revision = await store.revision(key, revisionId);
+  await store.bindRequest(key, revisionId, idempotencyKey);
+
+  const id = cacheKey(revision.entry);
+  let artifact = await cachedArtifact(env.DB, store, revision, id);
+  if (!artifact) {
+    const job = await enqueue(env.DB, {
+      id, type: 'artifact', kind: revision.entry.kind, revisionId: revision.revisionId, payload: { entry: revision.entry },
+    }, Number(env.MAX_PENDING_JOBS ?? 50));
+    if (job.state === 'failed') fail(422, 'preparation_failed', 'ZIP preparation failed; an operator must inspect and retry the task');
+    if (job.state !== 'done') {
+      ctx.waitUntil(dispatch(env));
+      return json({ state: 'pending', jobId: id, retryAfter: 15 }, 202);
+    }
+    // Completion may have committed between the cache miss and enqueue.
+    artifact = await cachedArtifact(env.DB, store, revision, id);
+    if (!artifact) fail(503, 'artifact_missing', 'Prepared artifact must be recovered');
+  }
+
+  await store.allowed(revision.entry, artifact);
+  validateObject(await env.BUCKET.head(artifact.storageKey), artifact);
+  await liveRepository(env, revision.entry);
+  const result = await store.issueTicket(key, revisionId, artifact, idempotencyKey);
+  const { storageKey, ...publicArtifact } = result.artifact;
+  return json({
+    url: `${env.PUBLIC_URL}/v1/files/${result.ticket.token}`,
+    expiresAt: new Date(result.ticket.expires).toISOString(),
+    artifact: publicArtifact,
+  });
+}
+
+async function serveFile(request, env, store, token) {
+  const { revision, artifact } = await store.redeem(token);
+  await liveRepository(env, revision.entry);
+  validateObject(await env.BUCKET.head(artifact.storageKey), artifact);
+  const range = rangeOf(request.headers.get('range'), artifact.size);
+  const length = range ? range.end - range.start + 1 : artifact.size;
+  let object;
+  if (request.method !== 'HEAD') {
+    const options = range ? { range: { offset: range.start, length } } : undefined;
+    object = await env.BUCKET.get(artifact.storageKey, options);
+    if (!object) fail(503, 'artifact_missing', 'Artifact must be restored');
+    validateObject(object, artifact);
+  }
+  // Policy may have changed during the repository and storage checks, even for old tickets.
+  await store.redeem(token);
+  const headers = {
+    'Content-Type': 'application/zip',
+    'Content-Length': String(length),
+    'Content-Disposition': `attachment; filename="${artifact.filename}"`,
+    'Accept-Ranges': 'bytes',
+  };
+  if (range) headers['Content-Range'] = `bytes ${range.start}-${range.end}/${artifact.size}`;
+  return new Response(object?.body ?? null, { status: range ? 206 : 200, headers });
+}
+
 async function handle(request,env,ctx) {
   const url=new URL(request.url),route=url.pathname,method=request.method,store=new Store(env.DB,env.CURSOR_SECRET);
   if(method==='GET'&&route==='/healthz') {
@@ -73,41 +132,9 @@ async function handle(request,env,ctx) {
     if(input.lock.registryUrl.replace(/\/$/,'')!==env.PUBLIC_URL)return json({state:'unknown',reason:'registry-mismatch'});
     return json(await store.checkUpdate(input.lock,input));
   }
-  if(method==='POST'&&route==='/v1/downloads') {
-    const input=downloadSchema.parse(await body(request,4096));
-    const revision=await store.revision(input.key,input.revisionId);
-    await store.bindRequest(input.key,input.revisionId,input.idempotencyKey);
-    const id=cacheKey(revision.entry);
-    let artifact=await cachedArtifact(env.DB,store,revision,id);
-    if(!artifact) {
-      const job=await enqueue(env.DB,{id,type:'artifact',kind:revision.entry.kind,revisionId:revision.revisionId,payload:{entry:revision.entry}},Number(env.MAX_PENDING_JOBS??50));
-      if(job.state==='failed')fail(422,'preparation_failed','ZIP preparation failed; an operator must inspect and retry the task');
-      if(job.state!=='done') {
-        ctx.waitUntil(dispatch(env));
-        return json({state:'pending',jobId:id,retryAfter:15},202);
-      }
-      // Completion may have committed between the cache miss and enqueue.
-      artifact=await cachedArtifact(env.DB,store,revision,id);
-      if(!artifact)fail(503,'artifact_missing','Prepared artifact must be recovered');
-    }
-    await store.allowed(revision.entry,artifact);
-    validateObject(await env.BUCKET.head(artifact.storageKey),artifact);
-    await liveRepository(env,revision.entry);
-    const result=await store.issueTicket(input.key,input.revisionId,artifact,input.idempotencyKey);
-    const {storageKey,...publicArtifact}=result.artifact;
-    return json({url:`${env.PUBLIC_URL}/v1/files/${result.ticket.token}`,expiresAt:new Date(result.ticket.expires).toISOString(),artifact:publicArtifact});
-  }
-  const fileMatch=/^\/v1\/files\/([A-Za-z0-9_-]{43})$/.exec(route);
-  if(['GET','HEAD'].includes(method)&&fileMatch) {
-    let record=await store.redeem(fileMatch[1]);await liveRepository(env,record.revision.entry);
-    const artifact=record.artifact;
-    validateObject(await env.BUCKET.head(artifact.storageKey),artifact);
-    const range=rangeOf(request.headers.get('range'),artifact.size);
-    const object=method==='HEAD'?null:await env.BUCKET.get(artifact.storageKey,range?{range:{offset:range.start,length:range.end-range.start+1}}:undefined);
-    if(method!=='HEAD'){if(!object)fail(503,'artifact_missing','Artifact must be restored');validateObject(object,artifact);}
-    record=await store.redeem(fileMatch[1]); // final current-policy gate, including old tickets
-    return new Response(object?.body??null,{status:range?206:200,headers:{'Content-Type':'application/zip','Content-Length':String(range?range.end-range.start+1:artifact.size),'Content-Disposition':`attachment; filename="${artifact.filename}"`,'Accept-Ranges':'bytes',...(range?{'Content-Range':`bytes ${range.start}-${range.end}/${artifact.size}`}:{})}});
-  }
+  if (method === 'POST' && route === '/v1/downloads') return requestDownload(request, env, ctx, store);
+  const fileMatch = /^\/v1\/files\/([A-Za-z0-9_-]{43})$/.exec(route);
+  if (fileMatch && (method === 'GET' || method === 'HEAD')) return serveFile(request, env, store, fileMatch[1]);
   const publication=/^\/admin\/snapshots\/(plugins|worlds)(?:\/(.*))?$/.exec(route);
   if(method==='POST'&&publication){authorize(request,env[`${publication[1].toUpperCase()}_INGEST_TOKEN`]);return publicationRoute(env,publication[1],publication[2]?.split('/')??[],request);}
   if(method==='GET'&&route==='/admin/status') {
