@@ -245,4 +245,12 @@ test('permanent validation errors and unknown task types remain terminal (retrya
   const unknownJob = await h.db.prepare('SELECT state, attempts FROM jobs WHERE id=?').bind(unknownClaim.job.id).first();
   assert.equal(unknownJob.state, 'failed');
   assert.equal(unknownJob.attempts, 1);
+
+  // 4. Permanent request-construction TypeError (invalid header) is NOT misclassified as retryable.
+  const { apiClient } = await import('../scripts/api.mjs');
+  const badClient = apiClient({ url: 'https://api.covel.cc', token: 'secret', fetchImpl: async () => { assert.fail('fetch must not run'); } });
+  await assert.rejects(
+    badClient.request('/internal/claim', { headers: { 'Invalid Header\r\n': 'x' } }),
+    (err) => err instanceof TypeError && err.retryable !== true && err.name !== 'ApiTransportError',
+  );
 });

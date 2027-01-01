@@ -56,18 +56,23 @@ export function apiClient({ url, token, fetchImpl = fetch }) {
   }
   const request = async (path, { method = 'POST', data, bytes, headers = {} } = {}) => {
     const body = bytes ?? (data === undefined ? undefined : JSON.stringify(data));
+    const targetUrl = `${base.origin}${path}`;
+    const requestHeaders = {
+      Authorization: `Bearer ${token}`,
+      ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(body === undefined ? {} : { 'Content-Length': String(Buffer.byteLength(body)) }),
+      ...headers,
+    };
+    // Validate URL, method, headers, and body outside the transport catch so
+    // permanent request-construction TypeErrors are never misclassified as retryable.
+    new Request(targetUrl, { method, redirect: 'error', headers: requestHeaders, body });
     let response;
     try {
-      response = await fetchImpl(`${base.origin}${path}`, {
+      response = await fetchImpl(targetUrl, {
         method,
         redirect: 'error',
         signal: AbortSignal.timeout(90000),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
-          ...(body === undefined ? {} : { 'Content-Length': String(Buffer.byteLength(body)) }),
-          ...headers,
-        },
+        headers: requestHeaders,
         body,
       });
     } catch (error) {
