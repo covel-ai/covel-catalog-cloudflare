@@ -59,21 +59,31 @@ export class Store {
     if(revision.conflict) fail(409,'version_conflict','This revision conflicts with a published version');
     const status=revisionStatus(revision,current);
     if(status!=='indexed') fail(409,'not_distributable','Revision metadata is incomplete');
-    revision.entry={...revision.entry,status,ownerId:current.ownerId,repository:current.repository,repositoryUrl:current.repositoryUrl};
+    const license=revision.revisionId===current.revisionId?(revision.entry.license??current.license):revision.entry.license;
+    revision.entry={...revision.entry,status,license,ownerId:current.ownerId,repository:current.repository,repositoryUrl:current.repositoryUrl};
     await this.allowed(revision.entry);
     return {...revision,_snapshotId:currentRow.snapshot_id};
   }
   async versions(key) {
     const current=await this.detail(key),policy=await this.policy();
-    const rows=await all(this.db,`SELECT r.data,
-      (SELECT json_group_array(json(data)) FROM (SELECT data FROM artifacts WHERE revision_id=r.id ORDER BY created DESC LIMIT 10)) artifacts,
+    const versionSelect=`SELECT r.id,r.data,
+      (SELECT json_group_array(json(data)) FROM (SELECT data FROM artifacts WHERE revision_id=r.id ORDER BY created DESC,rowid DESC LIMIT 10)) artifacts,
       (SELECT json_group_array(json(data)) FROM (SELECT data FROM observations WHERE revision_id=r.id ORDER BY rowid DESC LIMIT 200)) observations
-      FROM revisions r WHERE entry_key=? ORDER BY created DESC,id LIMIT 200`,key);
+      FROM revisions r`;
+    const rows=await all(this.db,`${versionSelect} WHERE r.entry_key=? ORDER BY r.created DESC,r.id LIMIT 200`,key);
+    if(current.revisionId&&!rows.some((row)=>row.id===current.revisionId)){
+      const active=await first(this.db,`${versionSelect} WHERE r.id=? AND r.entry_key=?`,current.revisionId,key);
+      if(active){
+        if(rows.length>=200)rows.pop();
+        rows.unshift(active);
+      }
+    }
     return rows.map((row)=>{
       const r=parse(row),artifacts=JSON.parse(row.artifacts),a=artifacts[0],{covelVersion,license,readmeUrl}=r.entry;
       const status=revisionStatus(r,current);
+      const effectiveLicense=status==='indexed'&&r.revisionId===current.revisionId?(license??current.license):license;
       return {...r,entry:undefined,contentHash:a?.contentHash??r.contentHash,hashScheme:a?.hashScheme??r.hashScheme,
-        metadata:{covelVersion,license,readmeUrl,status},blocked:Boolean(ruleFor({...r.entry,ownerId:current.ownerId},a,policy)),
+        metadata:{covelVersion,license:effectiveLicense,readmeUrl,status},blocked:Boolean(ruleFor({...r.entry,ownerId:current.ownerId},a,policy)),
         artifacts:artifacts.map(({storageKey,...a})=>a),observations:JSON.parse(row.observations)};
     });
   }

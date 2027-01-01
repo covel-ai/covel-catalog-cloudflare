@@ -293,3 +293,126 @@ test('all policy dimensions gate cached artifacts and old versions, and missing/
   await h.db.prepare('UPDATE policies SET expires=0 WHERE sequence=?').bind(sequence).run();
   assert.equal((await h.raw('/v1/catalog')).status,503);assert.equal((await h.raw('/v1/downloads','POST',input)).status,503);
 });
+
+test('pending revision revalidates status and license when current snapshot indexes the same revision', async (t) => {
+  const h = await setup(t);
+  await h.policy();
+  const store = new Store(h.db, secrets.CURSOR_SECRET);
+  await h.publish(catalog([entry({
+    status: 'pending', license: null, problems: ['missing-license'],
+    installUrl: null, pinnedUrl: null, github: undefined, ref: undefined,
+  })]));
+  const old = (await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).data;
+  const { revisionId } = old;
+  await assert.rejects(store.revision(key, revisionId), { code: 'not_distributable' });
+  const pendingHistory = (await h.raw(`/v1/entries/${encodeURIComponent(key)}/versions`)).data;
+  assert.equal(pendingHistory[0].metadata.status, 'pending');
+  assert.equal(pendingHistory[0].metadata.license, null);
+
+  // Root repository gains MIT LICENSE in a new commit; subpackage sourceTreeHash is unchanged.
+  await h.publish(catalog([entry({
+    commitSha: 'd'.repeat(40), status: 'indexed', license: 'MIT', problems: [],
+  })], { generatedAt: stamp(1) }));
+  const current = (await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).data;
+  assert.equal(current.revisionId, revisionId);
+  const revalidated = await store.revision(key, revisionId);
+  assert.equal(revalidated.entry.status, 'indexed');
+  assert.equal(revalidated.entry.license, 'MIT');
+  assert.equal(revalidated.entry.commitSha, old.commitSha);
+  const indexedHistory = (await h.raw(`/v1/entries/${encodeURIComponent(key)}/versions`)).data;
+  assert.equal(indexedHistory[0].metadata.status, 'indexed');
+  assert.equal(indexedHistory[0].metadata.license, 'MIT');
+
+  // Immutable revision record in D1 retains original source evidence.
+  const stored = JSON.parse((await h.db.prepare('SELECT data FROM revisions WHERE id=?').bind(revisionId).first()).data);
+  assert.equal(stored.entry.status, 'pending');
+  assert.equal(stored.entry.license, null);
+  assert.equal(stored.entry.commitSha, old.commitSha);
+
+  // Reverting to pending or advancing to a new package tree stops projecting the old pending revision.
+  await h.publish(catalog([entry({
+    status: 'pending', license: null, problems: ['missing-license'],
+    installUrl: null, pinnedUrl: null, github: undefined, ref: undefined,
+  })], { generatedAt: stamp(2) }));
+  await assert.rejects(store.revision(key, revisionId), { code: 'not_distributable' });
+  assert.equal((await h.raw(`/v1/entries/${encodeURIComponent(key)}/versions`)).data[0].metadata.license, null);
+
+  await h.publish(catalog([entry({ sourceTreeHash: 'e'.repeat(64) })], { generatedAt: stamp(3) }));
+  await assert.rejects(store.revision(key, revisionId), { code: 'not_distributable' });
+  const oldInHistory = (await h.raw(`/v1/entries/${encodeURIComponent(key)}/versions`)).data.find((v) => v.revisionId === revisionId);
+  assert.equal(oldInHistory.metadata.status, 'pending');
+  assert.equal(oldInHistory.metadata.license, null);
+});
+
+test('bounded versions history always includes active current revision after 201+ revisions and branch revert', async (t) => {
+  const h = await setup(t);
+  await h.policy();
+  const hex = (n) => n.toString(16).padStart(64, '0');
+  const commit = (n) => n.toString(16).padStart(40, '0');
+  await h.publish(catalog([entry({ sourceTreeHash: hex(1), commitSha: commit(1) })]));
+  const rev1 = (await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).data;
+  const baseCreated = (await h.db.prepare('SELECT created FROM revisions WHERE id=?').bind(rev1.revisionId).first()).created;
+
+  // Insert 200 newer revisions (2..201) so rev1 falls outside the top-200 created DESC window.
+  const inserts = [];
+  for (let i = 2; i <= 201; i++) {
+    const revEntry = entry({ sourceTreeHash: hex(i), commitSha: commit(i), fetchedAt: stamp(i) });
+    const revId = `rev-${String(i).padStart(4, '0')}`;
+    const record = {
+      revisionId: revId,
+      entryKey: key,
+      channel: 'branch',
+      version: revEntry.version,
+      commitSha: revEntry.commitSha,
+      sourceTreeHash: revEntry.sourceTreeHash,
+      contentHash: null,
+      hashScheme: 'covel-package-v1',
+      conflict: false,
+      createdAt: stamp(i),
+      entry: revEntry,
+    };
+    inserts.push(
+      h.db
+        .prepare('INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?)')
+        .bind(revId, key, revEntry.version, 'branch', revEntry.sourceTreeHash, 0, baseCreated + i * 1000, JSON.stringify(record)),
+    );
+  }
+  await h.db.batch(inserts);
+
+  // Branch reverts back to rev1's source tree on commit 202.
+  await h.publish(catalog([entry({ sourceTreeHash: hex(1), commitSha: commit(202), fetchedAt: stamp(202) })], { generatedAt: stamp(202) }));
+  const reverted = (await h.raw(`/v1/entries/${encodeURIComponent(key)}`)).data;
+  assert.equal(reverted.revisionId, rev1.revisionId);
+
+  const history = (await h.raw(`/v1/entries/${encodeURIComponent(key)}/versions`)).data;
+  assert.equal(history.length, 200);
+  const active = history.find((v) => v.revisionId === rev1.revisionId);
+  assert.ok(active, 'Active reverted revision must remain present in bounded versions history');
+  assert.equal(active.metadata.status, 'indexed');
+  assert.equal(active.conflict, false);
+  assert.equal(active.blocked, false);
+  assert.equal(active.observations.length, 2);
+
+  // Policy blocks and artifact hashes still project accurately on the reverted active revision.
+  const digest = 'f'.repeat(64);
+  const artifact = {
+    storageKey: `artifacts/${digest}.zip`,
+    artifactSha256: digest,
+    contentHash: 'c'.repeat(64),
+    packagerVersion: PACKAGER_VERSION,
+    hashScheme: 'covel-package-v1',
+    size: 42,
+    filename: 'demo.zip',
+  };
+  await h.db
+    .prepare('INSERT INTO artifacts VALUES(?,?,?,?,?)')
+    .bind(rev1.revisionId, artifact.packagerVersion, digest, JSON.stringify(artifact), Date.now())
+    .run();
+  await h.policy(policy([{ id: 'block-rev1', artifactSha256: digest, reason: 'blocked', createdAt: stamp(203) }], 2));
+  const blockedHistory = (await h.raw(`/v1/entries/${encodeURIComponent(key)}/versions`)).data;
+  assert.equal(blockedHistory.length, 200);
+  const blockedActive = blockedHistory.find((v) => v.revisionId === rev1.revisionId);
+  assert.equal(blockedActive.blocked, true);
+  assert.equal(blockedActive.contentHash, artifact.contentHash);
+  assert.equal(blockedActive.artifacts.length, 1);
+});

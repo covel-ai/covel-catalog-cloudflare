@@ -126,3 +126,131 @@ test('collection runner resumes durable checkpoints and a lost shard acknowledge
   assert.equal((await h.db.prepare('SELECT count(*) n FROM snapshots').first()).n,1);
   assert.equal((await h.db.prepare('SELECT state FROM jobs').first()).state,'done');
 });
+
+for (const [label, method, makeError] of [
+  ['load offline TypeError', 'GET', () => new TypeError('fetch failed')],
+  ['save TimeoutError', 'PUT', () => new DOMException('The operation was aborted due to timeout', 'TimeoutError')],
+]) {
+  test(`checkpoint ${label} keeps collection job retryable and resumable`, async (t) => {
+    const h = await setup(t);
+    await h.policy();
+    const runner = h.client(secrets.RUNNER_TOKEN);
+    await runner.json('/internal/enqueue-collection', {
+      data: { kind: 'worlds', round: `transport-${label.replace(/\W+/g, '-').toLowerCase()}` },
+    });
+    const lease = await runner.json('/internal/claim', { data: {} });
+    const repo = {
+      id: 42, full_name: 'covel-ai/covel-worlds', name: 'covel-worlds',
+      private: false, disabled: false, archived: false, default_branch: 'main',
+      owner: { id: 7, login: 'covel-ai' }, topics: ['covel-world'], stargazers_count: 1, license: { spdx_id: 'MIT' },
+    };
+    const cacheDir = await mkdtemp(path.join(os.tmpdir(), 'covel-transport-'));
+    let checkpointCalls = 0;
+    const fetchImpl = async (url, init) => {
+      url = new URL(url);
+      if (url.hostname === 'api.covel.cc') {
+        if (url.pathname.endsWith('/github/reserve')) await h.unblockGitHub();
+        if (url.pathname.includes('/checkpoint/') && (init?.method ?? 'GET') === method) {
+          checkpointCalls++;
+          throw makeError();
+        }
+        return h.fetchImpl(url, init);
+      }
+      assert.equal(url.origin, 'https://api.github.com');
+      if (url.pathname === '/search/repositories') return Response.json({ incomplete_results: false, total_count: 1, items: [repo] });
+      if (url.pathname === '/repositories/42' || url.pathname === '/repos/covel-ai/covel-worlds') return Response.json(repo);
+      if (url.pathname.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40), commit: { tree: { sha: 'b'.repeat(40) } } });
+      if (url.pathname.includes('/git/trees/')) return Response.json({ truncated: false, tree: [] });
+      assert.fail(`Unexpected GitHub route ${url.pathname}`);
+    };
+    await assert.rejects(
+      executeJob({ url: 'https://api.covel.cc', claim: lease, fetchImpl, cacheDir }),
+      /Trusted task failed/,
+    );
+    assert.equal(checkpointCalls, 1);
+    const job = await h.db.prepare('SELECT state, attempts, error FROM jobs WHERE id=?').bind(lease.job.id).first();
+    assert.equal(job.state, 'queued');
+    assert.equal(job.attempts, 1);
+    assert.equal(job.error, 'collection_failed');
+  });
+}
+
+test('permanent validation errors and unknown task types remain terminal (retryable: false)', async (t) => {
+  const h = await setup(t);
+  await h.policy();
+  const runner = h.client(secrets.RUNNER_TOKEN);
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), 'covel-permanent-'));
+  const repo = {
+    id: 42, full_name: 'covel-ai/covel-worlds', name: 'covel-worlds',
+    private: false, disabled: false, archived: false, default_branch: 'main',
+    owner: { id: 7, login: 'covel-ai' }, topics: ['covel-world'], stargazers_count: 1, license: { spdx_id: 'MIT' },
+  };
+
+  // 1. MetadataError during artifact preparation marks the job failed immediately.
+  const badEntry = entry({ kind: 'worlds', path: 'worlds/demo', repository: 'invalid repository name' });
+  await h.db
+    .prepare("INSERT INTO jobs(id,type,kind,revision_id,payload,state,attempts,available,created) VALUES(?,?,?,?,?,'queued',0,0,0)")
+    .bind('a'.repeat(64), 'artifact', 'worlds', 'rev-bad', JSON.stringify({ entry: badEntry }))
+    .run();
+  const metaClaim = await runner.json('/internal/claim', { data: {} });
+  await assert.rejects(
+    executeJob({ url: 'https://api.covel.cc', claim: metaClaim, fetchImpl: h.fetchImpl, cacheDir }),
+    /Trusted task failed/,
+  );
+  const metaJob = await h.db.prepare('SELECT state, attempts FROM jobs WHERE id=?').bind(metaClaim.job.id).first();
+  assert.equal(metaJob.state, 'failed');
+  assert.equal(metaJob.attempts, 1);
+
+  // 2. HTTP 4xx API validation error during checkpoint call marks the job failed immediately.
+  await runner.json('/internal/enqueue-collection', { data: { kind: 'worlds', round: 'permanent-4xx' } });
+  const http4xxClaim = await runner.json('/internal/claim', { data: {} });
+  let rejected4xx = 0;
+  await assert.rejects(
+    executeJob({
+      url: 'https://api.covel.cc',
+      claim: http4xxClaim,
+      cacheDir,
+      fetchImpl: async (url, init) => {
+        const parsed = new URL(url);
+        if (parsed.hostname === 'api.covel.cc') {
+          if (parsed.pathname.endsWith('/github/reserve')) await h.unblockGitHub();
+          if (parsed.pathname.includes('/checkpoint/')) {
+            rejected4xx++;
+            return Response.json({ code: 'checkpoint_scope' }, { status: 400 });
+          }
+          return h.fetchImpl(parsed, init);
+        }
+        assert.equal(parsed.origin, 'https://api.github.com');
+        if (parsed.pathname === '/search/repositories') return Response.json({ incomplete_results: false, total_count: 1, items: [repo] });
+        assert.fail(`Unexpected GitHub route ${parsed.pathname}`);
+      },
+    }),
+    /Trusted task failed/,
+  );
+  assert.equal(rejected4xx, 1);
+  const http4xxJob = await h.db.prepare('SELECT state, attempts FROM jobs WHERE id=?').bind(http4xxClaim.job.id).first();
+  assert.equal(http4xxJob.state, 'failed');
+  assert.equal(http4xxJob.attempts, 1);
+
+  // 3. Unknown task type marks the job failed immediately.
+  await h.db
+    .prepare("INSERT INTO jobs(id,type,kind,revision_id,payload,state,attempts,available,created) VALUES(?,?,?,?,?,'queued',0,0,0)")
+    .bind('b'.repeat(64), 'unknown', 'worlds', null, '{}')
+    .run();
+  const unknownClaim = await runner.json('/internal/claim', { data: {} });
+  await assert.rejects(
+    executeJob({ url: 'https://api.covel.cc', claim: unknownClaim, fetchImpl: h.fetchImpl, cacheDir }),
+    /Trusted task failed/,
+  );
+  const unknownJob = await h.db.prepare('SELECT state, attempts FROM jobs WHERE id=?').bind(unknownClaim.job.id).first();
+  assert.equal(unknownJob.state, 'failed');
+  assert.equal(unknownJob.attempts, 1);
+
+  // 4. Permanent request-construction TypeError (invalid header) is NOT misclassified as retryable.
+  const { apiClient } = await import('../scripts/api.mjs');
+  const badClient = apiClient({ url: 'https://api.covel.cc', token: 'secret', fetchImpl: async () => { assert.fail('fetch must not run'); } });
+  await assert.rejects(
+    badClient.request('/internal/claim', { headers: { 'Invalid Header\r\n': 'x' } }),
+    (err) => err instanceof TypeError && err.retryable !== true && err.name !== 'ApiTransportError',
+  );
+});
