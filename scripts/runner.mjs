@@ -72,7 +72,7 @@ export async function executeJob({url,claim,githubToken,fetchImpl=fetch,cacheDir
     }else throw new Error('Unknown task type');
     return {jobId:job.id,state:'done'};
   }catch(e){
-    const retryable=e.status===429||e.status>=500||e.name==='GitHubError';
+    const retryable=e.status===429||e.status>=500||e.name==='GitHubError'||e.retryable===true||e.name==='TimeoutError'||e.name==='AbortError';
     await client.json(`${base}/fail`,{data:{retryable,code:e.status===429?'github_budget':job.type==='collect'?'collection_failed':'preparation_failed'}}).catch(()=>{});
     // Do not emit transport bodies, headers, archive data, or credential-bearing errors.
     console.error(JSON.stringify({jobId:job.id,stage,status:e.status,state:'failed',retryable,diagnostic:e instanceof MetadataError||e instanceof GitHubError?e.message.slice(0,300):e.code??'transport_or_storage_error'}));throw new Error('Trusted task failed; checkpoint and previous snapshot retained');
